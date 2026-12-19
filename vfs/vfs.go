@@ -687,6 +687,9 @@ func fillInMissingSizes(total, used, free, unknownFree int64) (newTotal, newUsed
 	// used is now defined
 	if free < 0 {
 		free = total - used
+		if free < 0 {
+			free = 0
+		}
 	}
 	return total, used, free
 }
@@ -820,6 +823,19 @@ func (vfs *VFS) Chown(name string, uid, gid int) error {
 // mkdir creates a new directory with the specified name and permission bits
 // (before umask) returning the new directory node.
 func (vfs *VFS) mkdir(name string, perm os.FileMode) (*Dir, error) {
+	// The root directory node always exists, but the directory it
+	// represents may not, so make that on the backend.
+	if strings.Trim(name, "/") == "" {
+		if vfs.Opt.ReadOnly {
+			return nil, EROFS
+		}
+		err := vfs.f.Mkdir(vfs.ctx, "")
+		if err != nil {
+			fs.Errorf(vfs.root, "Dir.Mkdir failed to create directory: %v", err)
+			return nil, err
+		}
+		return vfs.root, nil
+	}
 	dir, leaf, err := vfs.StatParent(name)
 	if err != nil {
 		return nil, err
@@ -967,14 +983,14 @@ func (vfs *VFS) Readlink(name string) (s string, err error) {
 // On Windows, a symlink to a non-existent oldname creates a file symlink;
 // if oldname is later created as a directory the symlink will not work.
 // It returns the node created
-func (vfs *VFS) CreateSymlink(oldname, newname string) (Node, error) {
+func (vfs *VFS) CreateSymlink(oldname, newname string) (node Node, err error) {
 	if !vfs.Opt.Links {
 		fs.Errorf(newname, "symlinks not supported without the --links flag")
 		return nil, ENOSYS
 	}
 
 	// Destination can't exist
-	_, err := vfs.Stat(newname)
+	_, err = vfs.Stat(newname)
 	if err == nil {
 		return nil, EEXIST
 	} else if err != ENOENT {
@@ -1006,6 +1022,9 @@ func (vfs *VFS) CreateSymlink(oldname, newname string) (Node, error) {
 
 	// Write the symlink data
 	_, err = fh.Write([]byte(strings.ReplaceAll(oldname, "\\", "/")))
+	if err != nil {
+		return nil, err
+	}
 
 	return file, nil
 }

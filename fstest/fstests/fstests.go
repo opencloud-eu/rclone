@@ -597,6 +597,51 @@ func Run(t *testing.T, opt *Opt) {
 		}
 	})
 
+	// TestFsRootCannotChangeHost tests that a root beginning with //
+	// is treated as a path and can't move the remote to a host of the
+	// attacker's choosing.
+	//
+	// A root beginning with // is a network-path reference under the
+	// URL standard so a backend which resolves its root as a URL
+	// reference against a configured URL could send requests, and
+	// whatever credentials go with them, to the host named in the root.
+	t.Run("FsRootCannotChangeHost", func(t *testing.T) {
+		skipIfNotOk(t)
+		if !strings.HasSuffix(remoteName, ":") {
+			t.Skip("root of a path based remote can't be a network-path reference")
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }()
+		var connections atomic.Int32
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				connections.Add(1)
+				// Reply with junk so the client fails at once rather than retrying a closed connection
+				_, _ = conn.Write([]byte("\x00\xff\x00\xff junk\n"))
+				_ = conn.Close()
+			}
+		}()
+		host := ln.Addr().String()
+		for _, root := range []string{
+			"//" + host + "/",
+			"//" + host + "/" + subRemoteLeaf + "/",
+			"//user:pass@" + host + "/",
+		} {
+			remote := remoteName + root
+			f, err := fs.NewFs(context.Background(), remote)
+			if err == nil {
+				// Not all backends contact the remote in NewFs
+				_, _ = f.List(context.Background(), "")
+			}
+			assert.Equal(t, int32(0), connections.Load(), "remote %q connected to the host named in its root", remote)
+		}
+	})
+
 	// TestFsRmdirEmpty tests deleting an empty directory
 	t.Run("FsRmdirEmpty", func(t *testing.T) {
 		skipIfNotOk(t)
@@ -837,7 +882,8 @@ func Run(t *testing.T, opt *Opt) {
 		})
 
 		// TestFsOpenChunkWriter tests writing in chunks to fs
-		// then reads back the contents and check if they match
+		// then reads back the contents and check if they match,
+		// then overwrites the file and checks again
 		//
 		// The chunks are the size the chunk writer asks for, the
 		// last one short, as a multi-thread copy writes them
@@ -875,6 +921,12 @@ func Run(t *testing.T, opt *Opt) {
 				})
 			}
 			info, out, err := open(totalSize)
+			// Grow the file to the backend's multipart minimum, unless
+			// that is too big to hold in memory
+			if tooSmall, ok := errors.AsType[*fs.FileTooSmallError](err); ok && tooSmall.MinSize <= int64(128*fs.Mebi) {
+				totalSize = tooSmall.MinSize + int64(size1MB)
+				info, out, err = open(totalSize)
+			}
 			if errors.Is(err, fs.ErrorFileTooSmall) {
 				t.Skipf("file too small for multipart upload: %v", err)
 			}
@@ -893,27 +945,38 @@ func Run(t *testing.T, opt *Opt) {
 				require.NoError(t, err)
 			}
 
-			// Cut the file into chunks of the size the writer asked for
-			var contents []string
-			for offset := int64(0); offset < totalSize; offset += info.ChunkSize {
-				contents = append(contents, random.String(int(min(info.ChunkSize, totalSize-offset))))
+			write := func(out fs.ChunkWriter) string {
+				// Cut the file into chunks of the size the writer asked for
+				var contents []string
+				for offset := int64(0); offset < totalSize; offset += info.ChunkSize {
+					contents = append(contents, random.String(int(min(info.ChunkSize, totalSize-offset))))
+				}
+
+				// Write the chunks out of order, chunk 0 last
+				for i := 1; i <= len(contents); i++ {
+					chunkNumber := i % len(contents)
+					n, err := out.WriteChunk(ctx, chunkNumber, strings.NewReader(contents[chunkNumber]))
+					assert.NoError(t, err)
+					assert.Equal(t, int64(len(contents[chunkNumber])), n)
+				}
+
+				assert.NoError(t, out.Close(ctx))
+				return strings.Join(contents, "")
 			}
 
-			// Write the chunks out of order, chunk 0 last
-			for i := 1; i <= len(contents); i++ {
-				chunkNumber := i % len(contents)
-				n, err := out.WriteChunk(ctx, chunkNumber, strings.NewReader(contents[chunkNumber]))
-				assert.NoError(t, err)
-				assert.Equal(t, int64(len(contents[chunkNumber])), n)
-			}
-
-			assert.NoError(t, out.Close(ctx))
-
+			contents := write(out)
 			obj := fstest.NewObject(ctx, t, f, path)
-			originalContents := strings.Join(contents, "")
-			fileContents := ReadObject(ctx, t, obj, -1)
-			isEqual := originalContents == fileContents
-			assert.True(t, isEqual, "contents of file differ")
+			assert.True(t, contents == ReadObject(ctx, t, obj, -1), "contents of file differ")
+
+			// Overwrite it, as a multi-thread copy does
+			_, out, err = open(totalSize)
+			require.NoError(t, err)
+			contents = write(out)
+			obj = fstest.NewObject(ctx, t, f, path)
+			assert.True(t, contents == ReadObject(ctx, t, obj, -1), "contents of overwritten file differ")
+			entries, err := f.List(ctx, "writer-at-subdir")
+			require.NoError(t, err)
+			assert.Len(t, entries, 1)
 
 			assert.NoError(t, obj.Remove(ctx))
 			assert.NoError(t, f.Rmdir(ctx, "writer-at-subdir"))
@@ -2134,6 +2197,11 @@ func Run(t *testing.T, opt *Opt) {
 						// Don't let it fail the test (https://github.com/rclone/rclone/issues/5420)
 						if fsInfo.Name == "onedrive" && strings.Contains(err.Error(), "accountUpgradeRequired") {
 							t.Log("treating accountUpgradeRequired as success for PublicLink")
+							link, err = "bogus link to "+remote, nil
+						}
+						// For Kdrive, link expiry is a premium feature
+						if fsInfo.Name == "kdrive" && strings.Contains(err.Error(), "forbidden_error") && strings.Contains(err.Error(), "expiration date") {
+							t.Log("treating forbidden on expiration date as success for PublicLink")
 							link, err = "bogus link to "+remote, nil
 						}
 						return

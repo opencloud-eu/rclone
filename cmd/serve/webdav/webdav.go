@@ -8,10 +8,12 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	chi "github.com/go-chi/chi/v5"
@@ -238,6 +240,11 @@ type WebDAV struct {
 	webdavhandler *webdav.Handler
 	ctx           context.Context // for global config
 	etagHashType  hash.Type
+
+	// With an auth proxy each user gets their own handler so that
+	// locks are kept apart as the users' files are.
+	userHandlersMu sync.Mutex
+	userHandlers   map[string]*webdav.Handler
 }
 
 func webDAVCompressMiddleware() func(http.Handler) http.Handler {
@@ -265,6 +272,7 @@ func newWebDAV(ctx context.Context, f fs.Fs, opt *Options, vfsOpt *vfscommon.Opt
 		opt:          *opt,
 		provider:     proxy.NewProvider(ctx, f, vfsOpt, proxyOpt),
 		etagHashType: hash.None,
+		userHandlers: make(map[string]*webdav.Handler),
 	}
 	defer func() {
 		if err != nil {
@@ -336,6 +344,39 @@ func newWebDAV(ctx context.Context, f fs.Fs, opt *Options, vfsOpt *vfscommon.Opt
 	return w, nil
 }
 
+// handler returns the webdav handler for the backend serving the request.
+//
+// When using an auth proxy each backend gets its own lock system, as
+// lock names and tokens from one user's backend must not apply to
+// another's.
+func (w *WebDAV) handler(r *http.Request) *webdav.Handler {
+	if !w.provider.IsProxy() {
+		return w.webdavhandler
+	}
+	VFS, err := w.getVFS(r.Context())
+	if err != nil {
+		// No locks can be kept without a VFS as every file
+		// operation will fail, so the shared handler is safe here.
+		return w.webdavhandler
+	}
+	// The proxy names the backend after the user, credentials and
+	// client IP, so this is stable across VFS cache expiry.
+	key := fs.ConfigString(VFS.Fs())
+	w.userHandlersMu.Lock()
+	defer w.userHandlersMu.Unlock()
+	h := w.userHandlers[key]
+	if h == nil {
+		h = &webdav.Handler{
+			Prefix:     w.webdavhandler.Prefix,
+			FileSystem: w.webdavhandler.FileSystem,
+			LockSystem: webdav.NewMemLS(),
+			Logger:     w.webdavhandler.Logger,
+		}
+		w.userHandlers[key] = h
+	}
+	return h
+}
+
 // Gets the VFS in use for this request
 func (w *WebDAV) getVFS(ctx context.Context) (VFS *vfs.VFS, err error) {
 	return w.provider.Get(ctx)
@@ -398,6 +439,24 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	urlPath := r.URL.Path
+	err := checkPath(urlPath)
+	// COPY and MOVE also take a path from the Destination header.
+	//
+	// The webdav handler strips the BaseURL from it as a string
+	// prefix, turning "/base../x" into "../x", so check what is
+	// left after doing the same.
+	if err == nil && (r.Method == "COPY" || r.Method == "MOVE") {
+		var u *url.URL
+		u, err = url.Parse(r.Header.Get("Destination"))
+		if err == nil {
+			err = checkPath(strings.TrimPrefix(u.Path, w.opt.HTTP.BaseURL))
+		}
+	}
+	if err != nil {
+		fs.Infof(urlPath, "%s from %s rejected: %v", r.Method, r.RemoteAddr, err)
+		http.Error(rw, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	}
 	isDir := strings.HasSuffix(urlPath, "/")
 	remote := strings.Trim(urlPath, "/")
 	if !w.opt.DisableDirList && (r.Method == "GET" || r.Method == "HEAD") && isDir {
@@ -414,7 +473,7 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// return absolute references.
 	r.URL.Path = w.opt.HTTP.BaseURL + r.URL.Path
 	wrw := &webdavRW{ResponseWriter: rw}
-	w.webdavhandler.ServeHTTP(wrw, r)
+	w.handler(r).ServeHTTP(wrw, r)
 
 	if wrw.isSuccessfull() {
 		w.postprocess(r, remote)
@@ -515,6 +574,23 @@ func (w *WebDAV) logRequest(r *http.Request, err error) {
 	fs.Infof(r.URL.Path, "%s from %s", r.Method, r.RemoteAddr)
 }
 
+// checkPath returns an error if the client supplied path name has a
+// "." or ".." element. Such an element can't name anything inside
+// the directory served, and the VFS refuses to make nodes with such
+// names, so the request is rejected up front with a clear error.
+//
+// The elements are checked individually rather than the path compared
+// with path.Clean because path.Clean can't resolve a leading ".." in
+// a relative path and leaves it in place.
+func checkPath(name string) error {
+	for elem := range strings.SplitSeq(name, "/") {
+		if elem == "." || elem == ".." {
+			return fmt.Errorf("path %q has a %q element", name, elem)
+		}
+	}
+	return nil
+}
+
 // Mkdir creates a directory
 func (w *WebDAV) Mkdir(ctx context.Context, name string, perm os.FileMode) (err error) {
 	// defer log.Trace(name, "perm=%v", perm)("err = %v", &err)
@@ -522,12 +598,7 @@ func (w *WebDAV) Mkdir(ctx context.Context, name string, perm os.FileMode) (err 
 	if err != nil {
 		return err
 	}
-	dir, leaf, err := VFS.StatParent(name)
-	if err != nil {
-		return err
-	}
-	_, err = dir.Mkdir(leaf)
-	return err
+	return VFS.Mkdir(name, perm)
 }
 
 // OpenFile opens a file or a directory
