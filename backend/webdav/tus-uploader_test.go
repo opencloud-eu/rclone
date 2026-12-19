@@ -28,7 +28,8 @@ func newTusTestUploader(t *testing.T, server *httptest.Server, contents string) 
 		pacer: fs.NewPacer(context.Background(), pacer.NewDefault(pacer.MinSleep(0))),
 	}
 	// Wrap the reader so NewUpload buffers it, as it does for transfer readers.
-	upload := NewUpload(io.LimitReader(strings.NewReader(contents), int64(len(contents))), int64(len(contents)), nil, "")
+	upload, err := NewUpload(io.LimitReader(strings.NewReader(contents), int64(len(contents))), int64(len(contents)), nil, "")
+	require.NoError(t, err)
 	require.NotNil(t, upload)
 	return NewUploader(f, server.URL, upload, 0)
 }
