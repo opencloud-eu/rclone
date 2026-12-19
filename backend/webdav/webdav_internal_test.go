@@ -484,3 +484,103 @@ func TestNotFoundInMultistatus(t *testing.T) {
 	_, err = f.List(ctx, "missing")
 	assert.Equal(t, fs.ErrorDirNotFound, err)
 }
+
+// countingReader is a non-seekable reader which counts the bytes read from it.
+type countingReader struct {
+	r    io.Reader
+	read *atomic.Int64
+}
+
+func (c countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+func TestTusUploadStreamsChunks(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%v", partial), func(t *testing.T) {
+			testTusUploadStreamsChunks(t, partial)
+		})
+	}
+}
+
+// testTusUploadStreamsChunks uploads a file from a non-seekable reader with
+// tus. If partial is set, the server keeps only half of the first PATCH, so
+// the uploader has to send the rest of that chunk again.
+func testTusUploadStreamsChunks(t *testing.T, partial bool) {
+	const (
+		chunkSize = 10 * 1024 * 1024 // set by the opencloud vendor
+		size      = 5*chunkSize + 123
+	)
+	body := bytes.Repeat([]byte("0123456789abcdef"), size/16+1)[:size]
+	var sourceRead, received, maxAhead atomic.Int64
+	var got bytes.Buffer
+	var cutDone bool
+	// storeChunk records how far the source has been read ahead of what the
+	// server has received, then keeps the chunk, or half of it if cut is set.
+	storeChunk := func(r *http.Request, cut bool) int64 {
+		ahead := sourceRead.Load() - received.Load()
+		for {
+			old := maxAhead.Load()
+			if ahead <= old || maxAhead.CompareAndSwap(old, ahead) {
+				break
+			}
+		}
+		data, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		if cut {
+			data = data[:len(data)/2]
+		}
+		got.Write(data)
+		return received.Add(int64(len(data)))
+	}
+	var ts *httptest.Server
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			offset := storeChunk(r, false)
+			w.Header().Set("Location", ts.URL+"/uploads/1")
+			w.Header().Set("Upload-Offset", fmt.Sprint(offset))
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodPatch:
+			assert.Equal(t, fmt.Sprint(received.Load()), r.Header.Get("Upload-Offset"))
+			cut := partial && !cutDone
+			cutDone = cutDone || cut
+			offset := storeChunk(r, cut)
+			w.Header().Set("Upload-Offset", fmt.Sprint(offset))
+			w.WriteHeader(http.StatusNoContent)
+		case "MKCOL":
+			w.WriteHeader(http.StatusCreated)
+		case "PROPFIND":
+			if !strings.HasSuffix(r.URL.Path, "/file") {
+				w.WriteHeader(http.StatusMultiStatus)
+				_, _ = fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>%s</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, r.URL.Path)
+				return
+			}
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>%s</d:href><d:propstat><d:prop><d:getcontentlength>%d</d:getcontentlength><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, r.URL.Path, received.Load())
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	ts = httptest.NewServer(handler)
+	defer ts.Close()
+	configfile.Install()
+	ctx := context.Background()
+	m := configmap.Simple{
+		"type":   "webdav",
+		"url":    ts.URL + "/dav/spaces/space-id",
+		"vendor": "opencloud",
+	}
+	f, err := webdav.NewFs(ctx, remoteName, "", m)
+	require.NoError(t, err)
+
+	src := object.NewStaticObjectInfo("file", time.Now(), size, true, nil, f)
+	_, err = f.Put(ctx, countingReader{r: bytes.NewReader(body), read: &sourceRead}, src)
+	require.NoError(t, err)
+
+	assert.Equal(t, body, got.Bytes(), "the server should receive the whole file")
+	assert.LessOrEqual(t, maxAhead.Load(), int64(chunkSize), "the source should be read at most one chunk ahead of the server")
+}
