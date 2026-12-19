@@ -55,17 +55,20 @@ var OptionsInfo = fs.Options{{
 	Default: "anonymous",
 	Help:    "User name for authentication",
 }, {
-	Name:    "pass",
-	Default: "",
-	Help:    "Password for authentication (empty value allow every password)",
+	Name:      "pass",
+	Default:   "",
+	Help:      "Password for authentication (empty value allow every password)",
+	Sensitive: true,
 }, {
 	Name:    "cert",
 	Default: "",
 	Help:    "TLS PEM key (concatenation of certificate and CA certificate)",
+	IsPath:  true,
 }, {
 	Name:    "key",
 	Default: "",
 	Help:    "TLS PEM Private key",
+	IsPath:  true,
 }}
 
 // Options contains options for the http Server
@@ -535,12 +538,7 @@ func (d *driver) MakeDir(sctx *ftp.Context, path string) (err error) {
 		return err
 	}
 	defer VFS.Shutdown()
-	dir, leaf, err := VFS.StatParent(path)
-	if err != nil {
-		return err
-	}
-	_, err = dir.Mkdir(leaf)
-	return err
+	return VFS.Mkdir(path, 0777)
 }
 
 // GetFile download a file
